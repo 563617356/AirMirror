@@ -57,28 +57,30 @@ add('phase:resources', f'isa = PBXResourcesBuildPhase; files = ({uid("build:icon
 add('phase:frameworks', 'isa = PBXFrameworksBuildPhase; files = (); runOnlyForDeploymentPostprocessing = 0;')
 
 def build_settings(is_debug):
-    return (
-        'ALWAYS_SEARCH_USER_PATHS = NO; '
-        'CLANG_ENABLE_MODULES = YES; '
-        'CLANG_ENABLE_OBJC_ARC = YES; '
-        'CODE_SIGNING_ALLOWED = NO; '
-        f'DEBUG_INFORMATION_FORMAT = {"dwarf" if is_debug else "dwarf-with-dsym"}; '
-        'ENABLE_PREVIEWS = YES; '
-        f'GCC_OPTIMIZATION_LEVEL = {"0" if is_debug else "s"}; '
-        'IPHONEOS_DEPLOYMENT_TARGET = 16.0; '
-        'ONLY_ACTIVE_ARCH = NO; '
-        f'PRODUCT_BUNDLE_IDENTIFIER = {q(__import__("os").environ.get("AIRMIRROR_BUNDLE_ID", "com.opminiscreen.airmirror"))}; '
-        'PRODUCT_NAME = AirMirror; '
-        f'SWIFT_OPTIMIZATION_LEVEL = {"-Onone" if is_debug else "-O"}; '
-        f'SWIFT_ACTIVE_COMPILATION_CONDITIONS = {"DEBUG" if is_debug else ""}; '
-        f'INFOPLIST_FILE = {q(info_path)}; '
-        'GENERATE_INFOPLIST_FILE = NO; '
-        'SWIFT_VERSION = 5.0; '
-        'SDKROOT = iphoneos; '
-        'TARGETED_DEVICE_FAMILY = "1,2"; '
-        'ARCHS = arm64; '
+    parts = [
+        'ALWAYS_SEARCH_USER_PATHS = NO;',
+        'CLANG_ENABLE_MODULES = YES;',
+        'CLANG_ENABLE_OBJC_ARC = YES;',
+        'CODE_SIGNING_ALLOWED = NO;',
+        f'DEBUG_INFORMATION_FORMAT = {"dwarf" if is_debug else "dwarf-with-dsym"};',
+        'ENABLE_PREVIEWS = YES;',
+        f'GCC_OPTIMIZATION_LEVEL = {"0" if is_debug else "s"};',
+        'IPHONEOS_DEPLOYMENT_TARGET = 16.0;',
+        'ONLY_ACTIVE_ARCH = NO;',
+        f'PRODUCT_BUNDLE_IDENTIFIER = {q(__import__("os").environ.get("AIRMIRROR_BUNDLE_ID", "com.opminiscreen.airmirror"))};',
+        'PRODUCT_NAME = AirMirror;',
+        f'SWIFT_OPTIMIZATION_LEVEL = {"-Onone" if is_debug else "-O"};',
+        f'INFOPLIST_FILE = {q(info_path)};',
+        'GENERATE_INFOPLIST_FILE = NO;',
+        'SWIFT_VERSION = 5.0;',
+        'SDKROOT = iphoneos;',
+        'TARGETED_DEVICE_FAMILY = "1,2";',
+        'ARCHS = arm64;',
         'SUPPORTED_PLATFORMS = iphoneos;'
-    )
+    ]
+    if is_debug:
+        parts.append('SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;')
+    return ' '.join(parts)
 
 debug = add('config:debug', f'isa = PBXBuildConfiguration; buildSettings = {{ {build_settings(True)} }}; name = Debug;')
 release = add('config:release', f'isa = PBXBuildConfiguration; buildSettings = {{ {build_settings(False)} }}; name = Release;')
