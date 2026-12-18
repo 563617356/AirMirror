@@ -3,8 +3,9 @@ import Foundation
 /// Minimal AirPlay HTTP/RTSP probe server.
 ///
 /// Diagnostic build: listens on both IPv4 and IPv6 and on both AirPlay ports
-/// (7000 / 7001), and logs local addresses so a failed client connection can
-/// be attributed to the network layer instead of the handshake.
+/// (7000 / 7001), logs local addresses, and now answers the legacy pairing
+/// handshake (pair-setup / pair-verify) so a mirroring client can get past
+/// authentication. It still never decodes or renders the stream.
 final class AirPlayProbeServer {
 
     private let ports: [UInt16]
@@ -12,6 +13,11 @@ final class AirPlayProbeServer {
     private var listenFDs: [Int32] = []
     private var acceptSources: [DispatchSourceRead] = []
     private let queue = DispatchQueue(label: "airmirror.probe.server", qos: .userInitiated)
+
+    /// One pairing session for the (single) probe client; survives across the
+    /// multiple pair-setup / pair-verify requests iOS sends, which may arrive
+    /// on different TCP connections.
+    private var pairingSession = AirPlayPairing.shared.newSession()
 
     init(ports: [UInt16], onLog: @escaping (String) -> Void) {
         self.ports = ports
@@ -28,12 +34,14 @@ final class AirPlayProbeServer {
             self.acceptSources.forEach { $0.cancel() }
             self.acceptSources.removeAll()
             self.listenFDs.removeAll()
+            self.pairingSession = AirPlayPairing.shared.newSession()
         }
     }
 
     private func startOnQueue() {
         log("=== 网络自检 ===")
         for line in Self.localAddresses() { log("本机地址 \(line)") }
+        log("本机 Ed25519 公钥 pk=\(AirPlayPairing.shared.publicKeyHex)")
 
         for port in ports {
             guard let fd = openListener(port: port) else { continue }
@@ -43,26 +51,15 @@ final class AirPlayProbeServer {
             source.setCancelHandler { close(fd) }
             acceptSources.append(source)
             source.resume()
-            log("监听就绪 [::]:\(port)（IPv4/IPv6 双栈）")
         }
-        if listenFDs.isEmpty { log("警告：没有任何端口监听成功") }
+        log("监听就绪：端口 \(ports.map(String.init).joined(separator: ", "))")
     }
 
-    /// One dual-stack socket per port. IPV6_V6ONLY=0 makes it accept both
-    /// native IPv6 and IPv4-mapped connections, which is how modern iOS
-    /// devices usually reach a Bonjour service.
     private func openListener(port: UInt16) -> Int32? {
         let fd = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { log("socket(AF_INET6) 失败 errno \(errno)"); return nil }
-
         var v6only: Int32 = 0
-        if setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
-                      socklen_t(MemoryLayout<Int32>.size)) != 0 {
-            log("setsockopt IPV6_V6ONLY 失败 errno \(errno)，退回 IPv4")
-            close(fd)
-            return openIPv4Listener(port: port)
-        }
-
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
         var reuse: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
@@ -72,35 +69,12 @@ final class AirPlayProbeServer {
         addr.sin6_family = sa_family_t(AF_INET6)
         addr.sin6_port = in_port_t(port).bigEndian
         addr.sin6_addr = in6addr_any
-
         let bound = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
             }
         }
         guard bound == 0 else { log("绑定 [::]:\(port) 失败 errno \(errno)"); close(fd); return nil }
-        guard listen(fd, 16) == 0 else { log("listen \(port) 失败 errno \(errno)"); close(fd); return nil }
-        return fd
-    }
-
-    private func openIPv4Listener(port: UInt16) -> Int32? {
-        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard fd >= 0 else { log("socket(AF_INET) 失败 errno \(errno)"); return nil }
-        var reuse: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(port).bigEndian
-        addr.sin_addr.s_addr = inet_addr("0.0.0.0")
-        let bound = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0 else { log("绑定 0.0.0.0:\(port) 失败 errno \(errno)"); close(fd); return nil }
         guard listen(fd, 16) == 0 else { log("listen \(port) 失败 errno \(errno)"); close(fd); return nil }
         return fd
     }
@@ -124,84 +98,143 @@ final class AirPlayProbeServer {
         }
     }
 
-    private func handle(clientFD: Int32, peer: String) {
-        defer { close(clientFD) }
+    // MARK: - Request parsing
+
+    private struct Request {
+        var method = ""
+        var path = ""
+        var version = ""
+        var cseq = "1"
+        var contentType = ""
+        var headerText = ""
+        var body = Data()
+        var isRTSP: Bool { version.hasPrefix("RTSP/") }
+    }
+
+    /// Read one full request (headers + Content-Length body) from the socket,
+    /// using Data-level parsing so binary bodies survive intact.
+    private func readRequest(_ fd: Int32, peer: String) -> Request? {
         var received = Data()
         let chunk = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 1)
         defer { chunk.deallocate() }
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+        let deadline = Date().addingTimeInterval(10)
 
-        let deadline = Date().addingTimeInterval(8)
+        var headerEnd: Int?
+        var expectedBody = 0
         while Date() < deadline {
-            let n = read(clientFD, chunk.baseAddress, chunk.count)
+            let n = read(fd, chunk.baseAddress, chunk.count)
             if n <= 0 {
                 if n < 0 { log("读取失败 \(peer) errno \(errno)") }
                 break
             }
             received.append(Data(bytes: chunk.baseAddress!, count: n))
-            if let text = String(data: received, encoding: .utf8),
-               text.contains("\r\n\r\n") || text.contains("\n\n") {
-                let headerPart = text.components(separatedBy: "\r\n\r\n").first ?? text
-                if let lengthLine = headerPart.split(separator: "\r\n").first(where: { $0.lowercased().hasPrefix("content-length:") }),
-                   let expected = Int(lengthLine.split(separator: ":").last?.trimmingCharacters(in: .whitespaces) ?? ""),
-                   let separatorRange = text.range(of: "\r\n\r\n") {
-                    let bodyStart = text.index(separatorRange.upperBound, offsetBy: 0)
-                    let bodyBytes = text[bodyStart...].utf8.count
-                    if bodyBytes < expected { continue }
+            if headerEnd == nil, let range = received.firstRange(of: separator) {
+                headerEnd = range.upperBound
+                let headerData = received.subdata(in: 0..<range.lowerBound)
+                let text = String(data: headerData, encoding: .utf8) ?? ""
+                for line in text.split(separator: "\r\n") {
+                    let parts = line.split(separator: ":", maxSplits: 1)
+                    if parts.count == 2,
+                       parts[0].caseInsensitiveCompare("Content-Length") == .orderedSame {
+                        expectedBody = Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
+                    }
                 }
-                break
+            }
+            if let end = headerEnd, received.count - end >= expectedBody { break }
+        }
+        guard let end = headerEnd, !received.isEmpty else {
+            log("连接关闭但无完整请求 \(peer)")
+            return nil
+        }
+
+        let headerData = received.subdata(in: 0..<end)
+        let text = String(data: headerData, encoding: .utf8) ?? ""
+        var req = Request()
+        req.headerText = text
+        let lines = text.split(separator: "\r\n")
+        if let first = lines.first {
+            let comps = first.split(separator: " ")
+            if comps.count >= 3 {
+                req.method = String(comps[0])
+                req.path = String(comps[1])
+                req.version = String(comps[2])
             }
         }
-        guard !received.isEmpty else {
-            log("连接关闭但无数据 \(peer)")
-            return
+        for line in lines.dropFirst() {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            if parts.count != 2 { continue }
+            let name = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = parts[1].trimmingCharacters(in: .whitespaces)
+            if name == "cseq" { req.cseq = value }
+            if name == "content-type" { req.contentType = value }
         }
+        let bodyCount = min(expectedBody, received.count - end)
+        req.body = received.subdata(in: end..<(end + bodyCount))
+        return req
+    }
 
-        let requestLine = String(data: received, encoding: .utf8)?.split(separator: "\r\n").first.map(String.init) ?? "(binary)"
-        log("收到：\(requestLine)")
-        log("来自：\(peer)，共 \(received.count) 字节")
+    private func handle(clientFD: Int32, peer: String) {
+        defer { close(clientFD) }
+        guard let req = readRequest(clientFD, peer: peer) else { return }
+        log("收到：\(req.method) \(req.path) \(req.version)（body \(req.body.count) 字节）")
 
-        let response = buildResponse(for: received)
+        let response = buildResponse(for: req, peer: peer)
         let sent = response.withUnsafeBytes { raw in
             send(clientFD, raw.baseAddress, raw.count, 0)
         }
         if sent < 0 { log("发送失败 \(peer) errno \(errno)") }
     }
 
-    private func buildResponse(for request: Data) -> Data {
-        let text = String(data: request, encoding: .utf8) ?? ""
-        let firstLine = text.split(separator: "\r\n").first.map(String.init) ?? ""
-        let isRTSP = firstLine.hasPrefix("RTSP/")
-        let version = isRTSP ? "RTSP/1.0" : "HTTP/1.1"
-        let method = firstLine.split(separator: " ").first.map(String.init) ?? ""
-        let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
-        let cseq = headerValue("CSeq", in: text) ?? "1"
+    // MARK: - Response building
 
+    private func buildResponse(for req: Request, peer: String) -> Data {
+        let version = req.isRTSP ? "RTSP/1.0" : "HTTP/1.1"
         var status = "200 OK"
         var contentType: String?
         var body = Data()
         var extraHeaders: [(String, String)] = []
 
-        if method == "GET" && (path == "/" || path.isEmpty) {
-            // Human-readable reachability page for the browser self-test.
+        if req.method == "GET" && (req.path == "/" || req.path.isEmpty) {
             let html = """
             <html><head><meta name="viewport" content="width=device-width"></head>
             <body style="font:16px -apple-system;padding:24px">
             <h2>AirMirror 探测服务可达 ✓</h2>
-            <p>网络层正常，iPhone 能连到这台设备的 7000 端口。</p>
+            <p>网络层正常，iPhone 能连到这台设备的端口。</p>
             <p>如果这个页面能打开，但屏幕镜像连不上，问题在 AirPlay 握手协议层。</p>
             </body></html>
             """
             body = Data(html.utf8)
             contentType = "text/html; charset=utf-8"
-        } else if method == "GET" && path.contains("/info") {
-            let wantsTxt = text.contains("txtAirPlay") || text.contains("application/x-apple-binary-plist")
+        } else if req.path.contains("/pair-setup") {
+            // Legacy pair-setup: reply with our raw 32-byte Ed25519 public key.
+            pairingSession = AirPlayPairing.shared.newSession()
+            body = AirPlayPairing.shared.publicKeyData
+            contentType = "application/octet-stream"
+            log("pair-setup：返回 Ed25519 公钥 \(body.count) 字节")
+        } else if req.path.contains("/pair-verify") {
+            do {
+                if let first = req.body.first, first == 1 {
+                    body = try pairingSession.beginVerify(req.body)
+                    contentType = "application/octet-stream"
+                    log("pair-verify step1：返回 X25519 公钥 + 签名 \(body.count) 字节")
+                } else {
+                    try pairingSession.finishVerify(req.body)
+                    log("pair-verify step2：客户端签名校验通过 ✓")
+                }
+            } catch {
+                status = "470 Pairing Failed"
+                log("pair-verify 失败：\(error.localizedDescription)")
+            }
+        } else if req.method == "GET" && req.path.contains("/info") {
+            let wantsTxt = req.headerText.contains("txtAirPlay") ||
+                           req.contentType.contains("apple-binary-plist")
             if wantsTxt {
-                let txt = airPlayTXTDictionary()
-                let plist = ["txtAirPlay": txt]
+                let plist = ["txtAirPlay": airPlayTXTDictionary()]
                 body = (try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)) ?? Data()
                 contentType = "application/x-apple-binary-plist"
             } else {
-                let pk = Data(hex: AirPlayAdvertiser.publicKeyHex) ?? Data()
+                let pk = AirPlayPairing.shared.publicKeyData
                 let info: [String: Any] = [
                     "deviceID": "AA:BB:CC:DD:EE:FF",
                     "macAddress": "AA:BB:CC:DD:EE:FF",
@@ -219,23 +252,26 @@ final class AirPlayProbeServer {
                 body = (try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)) ?? Data()
                 contentType = "application/x-apple-binary-plist"
             }
-        } else if method == "OPTIONS" {
+        } else if req.method == "OPTIONS" {
             extraHeaders.append(("Public", "SETUP, RECORD, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER"))
-        } else if method == "GET" && path.contains("server-info") {
+        } else if req.method == "GET" && req.path.contains("server-info") {
             let info: [String: Any] = ["deviceid": "AA:BB:CC:DD:EE:FF", "features": Int64(0x5A7FFEE6), "model": "AppleTV3,2", "protovers": "1.0", "srcvers": "220.68"]
             body = (try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)) ?? Data()
             contentType = "application/x-apple-binary-plist"
-        } else if path.contains("/pair-setup") || path.contains("/pair-verify") ||
-                  path.contains("/fp-setup") || method == "SETUP" || method == "ANNOUNCE" ||
-                  method == "RECORD" || method == "FLUSH" || method == "TEARDOWN" ||
-                  method == "POST" || method == "GET_PARAMETER" || method == "SET_PARAMETER" {
-            if isRTSP { extraHeaders.append(("Public", "SETUP, RECORD, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER")) }
-        } else if method == "GET" {
+        } else if req.path.contains("/fp-setup") ||
+                  req.method == "SETUP" || req.method == "ANNOUNCE" ||
+                  req.method == "RECORD" || req.method == "FLUSH" || req.method == "TEARDOWN" ||
+                  req.method == "SET_PARAMETER" || req.method == "GET_PARAMETER" {
+            log("收到握手后请求 \(req.method) \(req.path)（此版不解码流）")
+            if req.isRTSP {
+                extraHeaders.append(("Public", "SETUP, RECORD, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER"))
+            }
+        } else if req.method == "GET" {
             status = "404 Not Found"
         }
 
         var header = "\(version) \(status)\r\n"
-        if isRTSP { header += "CSeq: \(cseq)\r\n" }
+        if req.isRTSP { header += "CSeq: \(req.cseq)\r\n" }
         if let contentType { header += "Content-Type: \(contentType)\r\n" }
         for (key, value) in extraHeaders { header += "\(key): \(value)\r\n" }
         header += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
@@ -249,22 +285,12 @@ final class AirPlayProbeServer {
             ("pw", "false"),
             ("flags", "0x4"),
             ("model", "AppleTV3,2"),
-            ("pk", AirPlayAdvertiser.publicKeyHex),
+            ("pk", AirPlayPairing.shared.publicKeyHex),
             ("pi", "2e388006-13ba-4041-9a67-25dd4a43d536"),
             ("srcvers", "220.68"),
             ("vv", "2")
         ]
         return Dictionary(uniqueKeysWithValues: fields.map { ($0.0, Data($0.1.utf8)) })
-    }
-
-    private func headerValue(_ name: String, in text: String) -> String? {
-        for line in text.split(separator: "\r\n") {
-            let parts = line.split(separator: ":", maxSplits: 1)
-            if parts.count == 2, parts[0].caseInsensitiveCompare(Substring(name)) == .orderedSame {
-                return parts[1].trimmingCharacters(in: .whitespaces)
-            }
-        }
-        return nil
     }
 
     // MARK: - Diagnostics
@@ -317,18 +343,4 @@ final class AirPlayProbeServer {
     }
 
     private func log(_ message: String) { onLog(message) }
-}
-
-extension Data {
-    init?(hex: String) {
-        var bytes = [UInt8]()
-        var index = hex.startIndex
-        while index < hex.endIndex {
-            let next = hex.index(index, offsetBy: 2)
-            guard next <= hex.endIndex, let byte = UInt8(hex[index..<next], radix: 16) else { return nil }
-            bytes.append(byte)
-            index = next
-        }
-        self.init(bytes)
-    }
 }

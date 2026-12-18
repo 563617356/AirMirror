@@ -11,10 +11,9 @@ final class AirPlayAdvertiser: NSObject, NetServiceDelegate {
     static let airPlayPort: Int = 7000
     static let raopPort: Int = 7001
 
-    /// Fixed Ed25519-style 32-byte public key encoded as 64 hex characters.
-    /// A production receiver generates this once per install and persists it;
-    /// a stable value is fine for a discovery probe because pairing is not completed.
-    static let publicKeyHex = "3B6F5A1C9D2E4807B5A6C3D1E0F98274A1C3B5D7E9F20486D0B1E3A5C7F9021D"
+    /// Real Ed25519 public key, generated once and persisted. Must match the
+    /// private key used in pair-verify, otherwise iOS rejects the connection.
+    static var publicKeyHex: String { AirPlayPairing.shared.publicKeyHex }
 
     private let name: String
     private var airPlayService: NetService?
