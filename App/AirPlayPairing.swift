@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import CommonCrypto
 
 /// Legacy AirPlay pairing (the "pair-setup" / "pair-verify" flow used by screen
 /// mirroring). Mirrors UxPlay's lib/pairing.c:
@@ -101,7 +102,7 @@ final class AirPlayPairing {
             // sig_msg = ourX25519 || theirX25519  (64 bytes) signed with our Ed25519 key
             var sigMessage = ourXRaw
             sigMessage.append(clientXRaw)
-            let signature = edPrivate.signature(for: sigMessage)
+            let signature = try edPrivate.signature(for: sigMessage)
 
             // Encrypt signature with AES-CTR using keys derived from the shared secret.
             let key = Self.derive(salt: "Pair-Verify-AES-Key", secret: sharedSecret)
@@ -149,9 +150,10 @@ final class AirPlayPairing {
             return Data(digest.prefix(length))
         }
 
-        /// AES-128-CTR via CryptoKit AES.ECB so we can skip blocks explicitly.
+        /// AES-128-CTR built from a single-block AES encryptor (CommonCrypto
+        /// ECB mode == raw block cipher) so we can skip blocks explicitly,
+        /// matching UxPlay's OpenSSL EVP CTR counter behaviour.
         private static func aesCTR(key: Data, iv: Data, input: Data, skipBlocks: Int) -> Data {
-            guard let cipher = try? AES.ECB(key: SymmetricKey(data: key)) else { return Data() }
             var counter = [UInt8](iv)
             func advance() {
                 for i in (0..<16).reversed() {
@@ -161,9 +163,11 @@ final class AirPlayPairing {
             }
             for _ in 0..<skipBlocks { advance() }
             var out = Data()
+            out.reserveCapacity(input.count)
             var offset = 0
             while offset < input.count {
-                let stream = (try? cipher.encrypt(Data(counter))) ?? Data(repeating: 0, count: 16)
+                let stream = aesEncryptBlock(key: key, block: Data(counter))
+                guard stream.count == 16 else { return Data() }
                 let n = min(16, input.count - offset)
                 for j in 0..<n {
                     out.append(input[offset + j] ^ stream[j])
@@ -172,6 +176,28 @@ final class AirPlayPairing {
                 advance()
             }
             return out
+        }
+
+        /// Raw AES-128 block encryption using CommonCrypto in ECB mode (no IV chaining).
+        private static func aesEncryptBlock(key: Data, block: Data) -> Data {
+            var out = [UInt8](repeating: 0, count: kCCBlockSizeAES128)
+            var outLength = 0
+            let status = key.withUnsafeBytes { keyBuf in
+                block.withUnsafeBytes { blockBuf in
+                    CCCrypt(
+                        CCOperation(kCCEncrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionECBMode),
+                        keyBuf.baseAddress, key.count,
+                        nil,
+                        blockBuf.baseAddress, block.count,
+                        &out, out.count,
+                        &outLength
+                    )
+                }
+            }
+            guard status == kCCSuccess else { return Data() }
+            return Data(out.prefix(outLength))
         }
     }
 }
