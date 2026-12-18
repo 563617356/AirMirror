@@ -1,0 +1,56 @@
+name: Build AirMirror probe (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate Xcode project
+        run: python3 Tools/generate_project.py
+
+      - name: Show build settings
+        run: xcodebuild -project AirMirror.xcodeproj -list
+
+      - name: Build unsigned arm64 IPA
+        run: |
+          set -euo pipefail
+          xcodebuild -project AirMirror.xcodeproj -target AirMirror \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY='' \
+            PRODUCT_BUNDLE_IDENTIFIER=com.opminiscreen.airmirror \
+            build
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP='build/ios/Build/Products/Release-iphoneos/AirMirror.app'
+          test -d "$APP"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          cd build/ipa
+          zip -qry ../AirMirror-0.1.0-unsigned.ipa Payload
+          ls -lh ../AirMirror-0.1.0-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirMirror-0.1.0-unsigned
+          path: build/AirMirror-0.1.0-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 90
