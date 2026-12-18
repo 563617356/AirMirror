@@ -42,7 +42,8 @@ icon_build = add('build:icon', f'isa = PBXBuildFile; fileRef = {uid("ref:icon")}
 product = add('product', 'isa = PBXFileReference; explicitFileType = wrapper.application; path = AirMirror.app; sourceTree = BUILT_PRODUCTS_DIR;')
 
 main_group = add('group:main', f'isa = PBXGroup; children = ({",".join(refs)}); sourceTree = "<group>";')
-root_group = add('group:root', f'isa = PBXGroup; children = ({uid("group:main")}, {uid("product")}); sourceTree = "<group>";')
+products_group = add('group:products', f'isa = PBXGroup; children = ({uid("product")}); name = Products; sourceTree = "<group>";')
+root_group = add('group:root', f'isa = PBXGroup; children = ({uid("group:main")}, {uid("group:products")}); sourceTree = "<group>";')
 
 target = add('target', (
     'isa = PBXNativeTarget; '
@@ -91,11 +92,12 @@ project_release = add('project:config:release', f'isa = PBXBuildConfiguration; b
 add('project:configlist', f'isa = PBXConfigurationList; buildConfigurations = ({uid("project:config:debug")}, {uid("project:config:release")}); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
 
 add('project:main', (
-    'isa = PBXProject; '
+    'isa = PBXProject; attributes = { LastUpgradeCheck = 1600; }; '
     f'buildConfigurationList = {uid("project:configlist")}; '
     'compatibilityVersion = "Xcode 14.0"; '
     'developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); '
     f'mainGroup = {uid("group:root")}; '
+    f'productRefGroup = {uid("group:products")}; '
     f'projectDirPath = ""; projectRoot = ""; targets = ({uid("target")});'
 ))
 
