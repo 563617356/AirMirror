@@ -83,13 +83,13 @@ def build_settings(is_debug):
         parts.append('SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;')
     return ' '.join(parts)
 
-debug = add('config:debug', f'isa = PBXBuildConfiguration; buildSettings = {{ {build_settings(True)} }}; name = Debug;')
-release = add('config:release', f'isa = PBXBuildConfiguration; buildSettings = {{ {build_settings(False)} }}; name = Release;')
-add('configlist', f'isa = PBXConfigurationList; buildConfigurations = ({uid("config:debug")}, {uid("config:release")}); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
+debug = add('config:debug', f'isa = XCBuildConfiguration; buildSettings = {{ {build_settings(True)} }}; name = Debug;')
+release = add('config:release', f'isa = XCBuildConfiguration; buildSettings = {{ {build_settings(False)} }}; name = Release;')
+add('configlist', f'isa = XCConfigurationList; buildConfigurations = ({uid("config:debug")}, {uid("config:release")}); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
 
-project_debug = add('project:config:debug', f'isa = PBXBuildConfiguration; buildSettings = {{ {build_settings(True)} }}; name = Debug;')
-project_release = add('project:config:release', f'isa = PBXBuildConfiguration; buildSettings = {{ {build_settings(False)} }}; name = Release;')
-add('project:configlist', f'isa = PBXConfigurationList; buildConfigurations = ({uid("project:config:debug")}, {uid("project:config:release")}); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
+project_debug = add('project:config:debug', f'isa = XCBuildConfiguration; buildSettings = {{ {build_settings(True)} }}; name = Debug;')
+project_release = add('project:config:release', f'isa = XCBuildConfiguration; buildSettings = {{ {build_settings(False)} }}; name = Release;')
+add('project:configlist', f'isa = XCConfigurationList; buildConfigurations = ({uid("project:config:debug")}, {uid("project:config:release")}); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
 
 add('project:main', (
     'isa = PBXProject; attributes = { LastUpgradeCheck = 1600; }; '
