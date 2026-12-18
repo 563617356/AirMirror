@@ -31,7 +31,7 @@ jobs:
       - name: Build unsigned arm64 IPA
         run: |
           set -euo pipefail
-          xcodebuild -project AirMirror.xcodeproj -target AirMirror \
+          xcodebuild -project AirMirror.xcodeproj -scheme AirMirror \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/ios \
