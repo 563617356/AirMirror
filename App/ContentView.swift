@@ -66,8 +66,13 @@ final class ProbeModel: ObservableObject {
 
     private func start() {
         log("启动探测：\(name)")
-        advertiser = AirPlayAdvertiser(name: name, onLog: { [weak self] text in self?.log(text) })
-        server = AirPlayProbeServer(port: 7000, onLog: { [weak self] text in self?.log(text) })
+        // Advertiser/server callbacks arrive on background threads; hop to main
+        // before touching @Published state.
+        let onLog: (String) -> Void = { [weak self] text in
+            Task { @MainActor in self?.log(text) }
+        }
+        advertiser = AirPlayAdvertiser(name: name, onLog: onLog)
+        server = AirPlayProbeServer(port: 7000, onLog: onLog)
         advertiser?.start()
         server?.start()
         running = true

@@ -71,6 +71,8 @@ final class AirPlayProbeServer {
                 }
             }
             if cfd < 0 { return }
+            var noSigPipe: Int32 = 1
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             let peer = String(cString: inet_ntoa(client.sin_addr))
             log("客户端接入 \(peer)")
             handle(clientFD: cfd, peer: peer)
