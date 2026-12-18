@@ -31,6 +31,24 @@ struct ContentView: View {
 
                 Divider()
 
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("网络自测").font(.headline)
+                    Text("用 iPhone Safari 打开下面地址，能显示绿色对勾页说明网络通、问题在 AirPlay 协议层；打不开则是网络/权限问题。")
+                        .font(.caption).foregroundColor(.secondary)
+                    if model.running, let ip = model.reachableURL {
+                        Link(ip, destination: URL(string: ip)!)
+                            .font(.system(size: 13, design: .monospaced))
+                            .padding(8)
+                            .background(Color.blue.opacity(0.1))
+                            .cornerRadius(6)
+                    } else {
+                        Text("启动后显示（需与 iPhone 同一 Wi-Fi）")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                }
+
+                Divider()
+
                 HStack {
                     Text("握手日志").font(.headline)
                     Spacer()
@@ -58,6 +76,7 @@ final class ProbeModel: ObservableObject {
     @Published var name = "iPad AirMirror"
     @Published var running = false
     @Published var logs: [String] = []
+    @Published var reachableURL: String?
 
     private var advertiser: AirPlayAdvertiser?
     private var server: AirPlayProbeServer?
@@ -72,9 +91,14 @@ final class ProbeModel: ObservableObject {
             Task { @MainActor in self?.log(text) }
         }
         advertiser = AirPlayAdvertiser(name: name, onLog: onLog)
-        server = AirPlayProbeServer(port: 7000, onLog: onLog)
+        server = AirPlayProbeServer(ports: [7000, 7001], onLog: onLog)
         advertiser?.start()
         server?.start()
+        if let ip = AirPlayProbeServer.primaryIPv4() {
+            reachableURL = "http://\(ip):7000"
+        } else {
+            reachableURL = nil
+        }
         running = true
     }
 
@@ -83,6 +107,7 @@ final class ProbeModel: ObservableObject {
         server?.stop()
         advertiser = nil
         server = nil
+        reachableURL = nil
         running = false
         log("已停止")
     }
