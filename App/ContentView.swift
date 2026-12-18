@@ -33,8 +33,11 @@ struct ContentView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("网络自测").font(.headline)
-                    Text("用 iPhone Safari 打开下面地址，能显示绿色对勾页说明网络通、问题在 AirPlay 协议层；打不开则是网络/权限问题。")
+                    Text("点「本机自测」让 App 自己连自己的 7000 端口，不用切到 Safari、不会退后台。若本机通过、另一台设备仍打不开，则是路由器客户端隔离。")
                         .font(.caption).foregroundColor(.secondary)
+                    Button("本机自测（点我）") { model.selfTest() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.running)
                     if model.running, let ip = model.reachableURL {
                         Link(ip, destination: URL(string: ip)!)
                             .font(.system(size: 13, design: .monospaced))
@@ -82,6 +85,33 @@ final class ProbeModel: ObservableObject {
     private var server: AirPlayProbeServer?
 
     func toggle() { running ? stop() : start() }
+
+    /// Ask the app itself to hit its own probe server on loopback. This proves
+    /// whether the listening socket + HTTP layer work, without backgrounding
+    /// the app (which would suspend the listener).
+    func selfTest() {
+        log("=== 本机自测开始 ===")
+        for line in AirPlayProbeServer.localAddresses() { log("地址 \(line)") }
+        let targets = ["http://127.0.0.1:7000", "http://127.0.0.1:7001"]
+        for target in targets {
+            guard let url = URL(string: target) else { continue }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 3
+            URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+                let message: String
+                if let error {
+                    message = "✗ \(target) 失败：\(error.localizedDescription)"
+                } else if let http = response as? HTTPURLResponse {
+                    let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    let ok = body.contains("可达")
+                    message = "\(ok ? "✓" : "?") \(target) HTTP \(http.statusCode)，\(data?.count ?? 0) 字节\(ok ? "（可达页正常）" : "")"
+                } else {
+                    message = "? \(target) 无有效响应"
+                }
+                Task { @MainActor in self?.log(message) }
+            }.resume()
+        }
+    }
 
     private func start() {
         log("启动探测：\(name)")

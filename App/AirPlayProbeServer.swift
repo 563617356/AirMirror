@@ -43,47 +43,90 @@ final class AirPlayProbeServer {
         for line in Self.localAddresses() { log("本机地址 \(line)") }
         log("本机 Ed25519 公钥 pk=\(AirPlayPairing.shared.publicKeyHex)")
 
+        // Separate IPv4 and IPv6 sockets. iOS frequently refuses to map
+        // IPv4 onto an AF_INET6 socket even when IPV6_V6ONLY=0 is set,
+        // which silently breaks 192.168.x.x connections. Listen on both
+        // families explicitly instead.
         for port in ports {
-            guard let fd = openListener(port: port) else { continue }
-            listenFDs.append(fd)
-            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-            source.setEventHandler { [weak self] in self?.acceptOnQueue(fd: fd) }
-            source.setCancelHandler { close(fd) }
-            acceptSources.append(source)
-            source.resume()
-        }
-        log("监听就绪：端口 \(ports.map(String.init).joined(separator: ", "))")
-    }
-
-    private func openListener(port: UInt16) -> Int32? {
-        let fd = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
-        guard fd >= 0 else { log("socket(AF_INET6) 失败 errno \(errno)"); return nil }
-        var v6only: Int32 = 0
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
-        var reuse: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in6()
-        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-        addr.sin6_family = sa_family_t(AF_INET6)
-        addr.sin6_port = in_port_t(port).bigEndian
-        addr.sin6_addr = in6addr_any
-        let bound = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            for fd in openListeners(port: port) {
+                listenFDs.append(fd)
+                let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                source.setEventHandler { [weak self] in self?.acceptOnQueue(fd: fd) }
+                source.setCancelHandler { close(fd) }
+                acceptSources.append(source)
+                source.resume()
             }
         }
-        guard bound == 0 else { log("绑定 [::]:\(port) 失败 errno \(errno)"); close(fd); return nil }
-        guard listen(fd, 16) == 0 else { log("listen \(port) 失败 errno \(errno)"); close(fd); return nil }
-        return fd
+        log("监听就绪：端口 \(ports.map(String.init).joined(separator: ", "))（IPv4/IPv6 分族独立监听，成败见上）")
+    }
+
+    /// Returns one socket per address family that successfully bound+listened.
+    private func openListeners(port: UInt16) -> [Int32] {
+        var result: [Int32] = []
+        var reuse: Int32 = 1
+
+        // ---- IPv4: 0.0.0.0:port ----
+        let fd4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        if fd4 >= 0 {
+            setsockopt(fd4, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd4, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(port).bigEndian
+            addr.sin_addr.s_addr = INADDR_ANY
+            let ok = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    bind(fd4, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 && listen(fd4, 16) == 0
+                }
+            }
+            if ok {
+                result.append(fd4)
+                log("✓ IPv4 监听 0.0.0.0:\(port) 成功")
+            } else {
+                log("✗ IPv4 监听 0.0.0.0:\(port) 失败 errno \(errno)")
+                close(fd4)
+            }
+        } else {
+            log("✗ socket(AF_INET) 失败 errno \(errno)")
+        }
+
+        // ---- IPv6: [::]:port, IPv6-only (v4 handled above) ----
+        let fd6 = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+        if fd6 >= 0 {
+            var v6only: Int32 = 1
+            setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd6, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in6()
+            addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr.sin6_family = sa_family_t(AF_INET6)
+            addr.sin6_port = in_port_t(port).bigEndian
+            addr.sin6_addr = in6addr_any
+            let ok = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    bind(fd6, sa, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0 && listen(fd6, 16) == 0
+                }
+            }
+            if ok {
+                result.append(fd6)
+                log("✓ IPv6 监听 [::]:\(port) 成功")
+            } else {
+                log("✗ IPv6 监听 [::]:\(port) 失败 errno \(errno)")
+                close(fd6)
+            }
+        } else {
+            log("✗ socket(AF_INET6) 失败 errno \(errno)")
+        }
+        return result
     }
 
     private func acceptOnQueue(fd: Int32) {
         while true {
-            var client = sockaddr_in6()
-            client.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-            var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            // sockaddr_storage covers both families since each listener is bound
+            // to exactly one family.
+            var client = sockaddr_storage()
+            var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let cfd = withUnsafeMutablePointer(to: &client) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                     accept(fd, sa, &len)
@@ -92,7 +135,7 @@ final class AirPlayProbeServer {
             if cfd < 0 { return }
             var noSigPipe: Int32 = 1
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            let peer = Self.describe(client, len: len)
+            let peer = Self.describeStorage(client)
             log("客户端接入 \(peer)（fd \(cfd)）")
             handle(clientFD: cfd, peer: peer)
         }
@@ -295,16 +338,26 @@ final class AirPlayProbeServer {
 
     // MARK: - Diagnostics
 
-    private static func describe(_ addr: sockaddr_in6, len: socklen_t) -> String {
+    private static func describeStorage(_ storage: sockaddr_storage) -> String {
         var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        let port = UInt16(bigEndian: addr.sin6_port)
-        if addr.sin6_family == sa_family_t(AF_INET6) {
-            let host = withUnsafePointer(to: addr.sin6_addr) { p in
+        switch Int32(storage.ss_family) {
+        case AF_INET:
+            var sin = withUnsafePointer(to: storage) { $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee } }
+            let port = UInt16(bigEndian: sin.sin_port)
+            let host = withUnsafePointer(to: &sin.sin_addr) { p in
+                inet_ntop(AF_INET, p, &buf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) }
+            }
+            return "\(host ?? "?") :\(port) [IPv4]"
+        case AF_INET6:
+            var sin6 = withUnsafePointer(to: storage) { $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee } }
+            let port = UInt16(bigEndian: sin6.sin6_port)
+            let host = withUnsafePointer(to: &sin6.sin6_addr) { p in
                 inet_ntop(AF_INET6, p, &buf, socklen_t(INET6_ADDRSTRLEN)).map { String(cString: $0) }
             }
-            if let host { return "[\(host)]:\(port)" }
+            return "[\(host ?? "?")]:\(port) [IPv6]"
+        default:
+            return "未知地址族 \(storage.ss_family)"
         }
-        return "未知地址族 \(addr.sin6_family):\(port)"
     }
 
     static func primaryIPv4() -> String? {
